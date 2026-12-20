@@ -34,3 +34,7 @@ class Settings:
             port=int(os.environ.get("PORT", "8080")),
             database=os.environ.get("DB_PATH", "data/avilo.sqlite3"),
         )
+
+
+def environment_token():
+    return os.environ.get("BOT_TOKEN", "").strip()

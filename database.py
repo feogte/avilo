@@ -1,4 +1,5 @@
 """Server-owned non-purchasable AVI points, catalog, orders and audit records."""
+import features
 import hashlib
 import json
 import re
@@ -9,7 +10,7 @@ from datetime import datetime, timezone
 
 MAX_POINTS = 10**12  # hundredths; bounds internal arithmetic, not a financial limit
 CARD_PREFIX = "8877"
-INITIAL_SETTINGS = {"maintenance": False, "support": "", "reviews": "", "channels": []}
+INITIAL_SETTINGS = {"maintenance": False, "support": "", "reviews": "", "channels": [], "log_channel_id": 0}
 
 
 class ShopError(Exception):
@@ -48,8 +49,12 @@ def serial(value):
 
 
 class Database:
-    def __init__(self, path, admin_id, support=""):
+    def __init__(self, path, admin_id, support="", *, test_payments=False, log_channel_id=0):
         self.path = str(path)
+        self.test_payments = bool(test_payments)
+        self.initial_log_channel_id = log_channel_id
+        if self.test_payments and "test" not in Path(self.path).name.lower():
+            raise ValueError("Test payments require a separate test database")
         self.admin_id = integer(admin_id, 1, 2**53-1)
         Path(self.path).parent.mkdir(parents=True, exist_ok=True)
         with sqlite3.connect(self.path,timeout=15) as bootstrap:
@@ -105,12 +110,20 @@ class Database:
                 result TEXT NOT NULL, PRIMARY KEY(user_id,key)
             );
             """)
+            conn.executescript(features.SCHEMA)
             # Additive migration for the existing v1 database; historical orders stay unchanged.
             for table in ("products","orders"):
                 if not any(r["name"]=="calling_code" for r in conn.execute(f"PRAGMA table_info({table})")):
                     conn.execute(f"ALTER TABLE {table} ADD COLUMN calling_code TEXT NOT NULL DEFAULT ''")
             for key, value in INITIAL_SETTINGS.items():
-                conn.execute("INSERT OR IGNORE INTO settings VALUES(?,?)", (key, json.dumps(support if key=="support" else value)))
+                conn.execute("INSERT OR IGNORE INTO settings VALUES(?,?)", (key, json.dumps(support if key=="support" else log_channel_id if key=="log_channel_id" else value)))
+            mode="test" if self.test_payments else "live"
+            saved=conn.execute("SELECT value FROM settings WHERE key='installation_mode'").fetchone()
+            if saved and json.loads(saved["value"])!=mode:
+                raise RuntimeError("Cannot switch a database between live and test mode")
+            if self.test_payments and not saved and conn.execute("SELECT COUNT(*) FROM users").fetchone()[0]:
+                raise RuntimeError("Test mode requires a new isolated database")
+            conn.execute("INSERT OR IGNORE INTO settings VALUES('installation_mode',?)",(json.dumps(mode),))
             owner = conn.execute("SELECT id FROM users WHERE number=1").fetchone()
             if owner and owner["id"] != self.admin_id:
                 raise RuntimeError("ADMIN_ID does not match the existing database owner.")
@@ -164,6 +177,10 @@ class Database:
     def _settings(self, c):
         return {r["key"]: json.loads(r["value"]) for r in c.execute("SELECT * FROM settings")}
 
+    @property
+    def log_channel_id(self):
+        with self.connection() as c:return self._settings(c).get("log_channel_id",0)
+
     def _available(self, c, uid):
         if self._user(c, uid)["blocked"]:
             raise ShopError("Доступ заблокирован.", 403)
@@ -178,7 +195,9 @@ class Database:
         return f"AVI_{prefix}_{n:07d}"
 
     def _log(self, c, op, title, detail):
-        c.execute("INSERT INTO logs(operation,title,detail,date) VALUES(?,?,?,?)", (op,title,detail,now()))
+        cur=c.execute("INSERT INTO logs(operation,title,detail,date) VALUES(?,?,?,?)", (op,title,detail,now()))
+        if self._settings(c).get("log_channel_id"):
+            c.execute("INSERT INTO log_outbox(log_id) VALUES(?)",(cur.lastrowid,))
 
     def _notice(self, c, op, uid, title, message):
         c.execute("INSERT INTO notices(operation,user_id,title,message,date) VALUES(?,?,?,?,?)", (op,uid,title,message,now()))
@@ -234,7 +253,7 @@ class Database:
                 result["stats"] = dict(c.execute("SELECT COUNT(*) AS users,COALESCE(SUM(balance),0) AS balances,COALESCE(SUM(spent),0) AS turnover FROM users").fetchone())
                 result["stats"]["orders"] = c.execute("SELECT COUNT(*) FROM orders").fetchone()[0]
                 result["stats"]["fees"] = c.execute("SELECT COALESCE(SUM(delta),0) FROM ledger WHERE type='fee'").fetchone()[0]
-            return result
+            return features.state_extra(self,c,uid,result,admin)
 
     def resolve(self, uid, value):
         num=serial(value)
@@ -252,7 +271,7 @@ class Database:
             raise ShopError("Недопустимое действие.")
         admin = verb.startswith("admin.")
         allowed={"purchase","transfer","admin.adjust","admin.block","admin.product","admin.hide",
-                 "admin.settings","admin.order_done"}
+                 "admin.settings","admin.order_done"} | features.VERBS
         if verb not in allowed:
             raise ShopError("Действие недоступно.",404)
         if admin and uid != self.admin_id:
@@ -266,7 +285,7 @@ class Database:
                 result=json.loads(previous["result"])
                 result["duplicate"]=True
                 return result
-            if not admin:
+            if not admin and not (verb=="news.optin" and data.get("enabled") is False):
                 self._available(c,uid)
             result=self._mutate(c,uid,verb,data)
             c.execute("INSERT INTO requests VALUES(?,?,?,?)",(uid,key,fingerprint,json.dumps(result,ensure_ascii=False)))
@@ -324,7 +343,7 @@ class Database:
             op=self._op(c,"ADMIN")
             bal=self._change(c,target,op,"adjust","Изменение баланса",reason,delta)
             msg=f"{op}: {delta/100:+g} AVI. Причина: {reason}. Остаток: {bal/100:g} AVI."
-            self._log(c,op,"Коррекция баланса",f"ID {target}\n{msg}")
+            self._log(c,op,"Коррекция баланса",f"ID {target}\nИзменение: {delta/100:+g} AVI\nБаланс: {bal/100:g} AVI\nПричина: {reason}")
             self._notice(c,op,target,"Баланс изменён",msg)
             return {"id":op,"message":"Баланс изменён.","notify":[[target,msg]]}
         if verb=="admin.block":
@@ -412,4 +431,4 @@ class Database:
             self._log(c,op,"Заказ выполнен",f"ID {item['user_id']}")
             self._notice(c,op,item["user_id"],"Заказ выполнен",msg)
             return {"id":op,"message":"Заказ выполнен.","notify":[[item["user_id"],msg]]}
-        raise ShopError("Действие недоступно.",404)
+        return features.mutate(self,c,uid,verb,d)

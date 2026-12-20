@@ -170,6 +170,73 @@ class Tests(unittest.TestCase):
         reopened=Database(self.path,100)
         self.assertEqual(reopened.state(101)["orders"][0]["numbers"],numbers)
 
+    def test_restored_features_and_live_payment_gate(self):
+        self.action(100,"admin.promo_create",{"code":"BONUS","pct":1000,"limit":1})
+        self.action(101,"promo.select",{"code":"BONUS"})
+        self.assertEqual(self.db.state(101)["promo"]["pct"],1000)
+        with self.assertRaises(ShopError):self.action(101,"deposit.create",{"method":"RUB","source":10000})
+        self.assertEqual(self.db.state(101)["user"]["balance"],0)
+        with self.assertRaises(ShopError):self.action(101,"admin.promo_create",{"code":"NO","pct":100,"limit":1})
+
+    def test_isolated_deposit_and_bonus_once(self):
+        path=Path(self.temp.name)/"payments-test.sqlite"
+        db=Database(path,100,test_payments=True)
+        for i in [101,102]:db.register({"id":i,"first_name":"Test"})
+        def act(uid,verb,data):
+            self.counter+=1
+            return db.action(uid,verb,data,f"test_deposit_{self.counter:08d}")
+        act(100,"admin.promo_create",{"code":"BONUS","pct":1000,"limit":1})
+        act(101,"promo.select",{"code":"BONUS"})
+        act(102,"promo.select",{"code":"BONUS"})
+        first=act(101,"deposit.create",{"method":"KZT","source":80000})
+        self.assertEqual(db.state(101)["user"]["balance"],0)
+        self.assertEqual(db.state(101)["history"][0]["status"],"pending")
+        act(100,"admin.deposit",{"id":first["id"],"decision":"approve"})
+        self.assertEqual(db.state(101)["user"]["balance"],11000)
+        second=act(102,"deposit.create",{"method":"STARS","source":10000})
+        act(100,"admin.deposit",{"id":second["id"],"decision":"approve"})
+        self.assertEqual(db.state(102)["user"]["balance"],9000)
+        with self.assertRaises(ShopError):act(100,"admin.deposit",{"id":first["id"],"decision":"approve"})
+        with self.assertRaises(RuntimeError):Database(path,100)
+
+    def test_private_log_queue_and_broadcast_optin(self):
+        from services import deliver_log, deliver_broadcast, membership
+        db=Database(Path(self.temp.name)/"logs.sqlite",100,log_channel_id=-1001234567890)
+        db.register({"id":101,"first_name":"One"})
+        db.register({"id":102,"first_name":"Two"})
+        class Bot:
+            def __init__(self):self.sent=[]
+            def call(self,method,**payload):
+                if method=="getChat":return {"type":"channel"}
+                if method=="getChatMember":return {"status":"member" if payload["user_id"]==101 else "left"}
+                self.sent.append((method,payload));return {}
+            def send(self,cid,txt):self.sent.append((cid,txt))
+        def act(uid,verb,data):
+            self.counter+=1
+            return db.action(uid,verb,data,f"logs_broadcast_{self.counter:08d}")
+        act(100,"admin.adjust",{"user":101,"delta":1000,"reason":"Private reason +12025550100"})
+        bot=Bot()
+        self.assertTrue(deliver_log(bot,db));self.assertIn("AVI_ADMIN",bot.sent[0][1])
+        self.assertNotIn("+12025550100",bot.sent[0][1]);self.assertFalse(deliver_log(bot,db))
+        act(100,"admin.channel_add",{"chat":"@examplechannel","link":"https://t.me/examplechannel"})
+        self.assertEqual(membership(bot,db,101),[])
+        self.assertEqual(len(membership(bot,db,102)),1)
+        act(101,"news.optin",{"enabled":True})
+        act(100,"admin.broadcast",{"text":"News","media":"","emoji":"","button":"","url":""})
+        self.assertTrue(deliver_broadcast(bot,db));self.assertEqual(bot.sent[-1][1]["chat_id"],101)
+        self.assertFalse(deliver_broadcast(bot,db))
+        self.assertEqual(db.state(100)["broadcasts"][0]["sent"],1)
+
+    def test_encrypted_backup(self):
+        from services import backup
+        from cryptography.fernet import Fernet
+        from unittest.mock import patch
+        key=Fernet.generate_key()
+        with patch.dict("os.environ",{"BACKUP_KEY":key.decode()}):
+            output=backup(self.db)
+        self.assertNotIn(b"SQLite format 3",output.read_bytes())
+        self.assertTrue(Fernet(key).decrypt(output.read_bytes()).startswith(b"SQLite format 3"))
+
     def test_bot_brand_admin_and_orders(self):
         bot=FakeBot()
         def message(uid,txt):

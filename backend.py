@@ -10,6 +10,7 @@ from pathlib import Path
 from urllib.parse import parse_qsl, urlparse
 from telegram_api import TelegramError
 from database import ShopError
+from services import membership,validate_channel,backup,backup_key
 
 ROOT = Path(__file__).resolve().parent
 MAX_BODY = 24 * 1024
@@ -75,7 +76,7 @@ def build_server(settings, database, telegram):
 
         def do_POST(self):
             path=urlparse(self.path).path
-            if path not in ("/api/session","/api/state","/api/recipient","/api/action"):
+            if path not in ("/api/session","/api/state","/api/recipient","/api/action","/api/backup"):
                 return self.reply(404,{"error":"Not found"})
             try:
                 length=int(self.headers.get("Content-Length","0"))
@@ -87,10 +88,34 @@ def build_server(settings, database, telegram):
                 return self.reply(401,{"error":"Откройте магазин заново через Telegram."})
             try:
                 uid=database.register(user)
+                missing=membership(telegram,database,uid)
                 if path in ("/api/session","/api/state"):
-                    return self.reply(200,database.state(uid))
+                    result=database.state(uid)
+                    result["required_channels"]=missing
+                    if missing:
+                        for k in ("products","orders","history","notices","leaders"):result[k]=[]
+                        result["user"].pop("balance",None);result["user"].pop("spent",None)
+                    if result["admin"]:result["backup_enabled"]=bool(backup_key());result["log_channel_id"]=str(database.log_channel_id)
+                    return self.reply(200,result)
+                if missing and not (body.get("action")=="news.optin" and body.get("data",{}).get("enabled") is False):
+                    raise ShopError("Подпишитесь на обязательные каналы.",403)
+                if path=="/api/backup":
+                    if uid!=settings.admin_id:raise ShopError("Доступ только владельцу.",403)
+                    return self.reply(200,backup(database).read_bytes(),"application/octet-stream")
                 if path=="/api/recipient":
                     return self.reply(200,database.resolve(uid,body.get("card")))
+                if uid==settings.admin_id and body.get("action")=="admin.channel_add":
+                    chat=body.get("data",{}).get("chat")
+                    if not isinstance(chat,str):raise ShopError("Укажите канал.")
+                    validate_channel(telegram,chat)
+                if uid==settings.admin_id and body.get("action")=="admin.log_channel":
+                    channel=body.get("data",{}).get("channel")
+                    if type(channel) is not int or channel>=0:raise ShopError("Неверный ID канала.")
+                    try:
+                        chat=telegram.call("getChat",chat_id=channel)
+                        if chat.get("type")!="channel" or chat.get("username") or chat.get("active_usernames"):raise ShopError("Канал логов должен быть закрытым.")
+                        validate_channel(telegram,str(channel))
+                    except TelegramError:raise ShopError("Бот не имеет доступа к каналу.") from None
                 result=database.action(uid,body.get("action"),body.get("data"),body.get("key"))
                 notifications=result.pop("notify",[])
                 failed=0
