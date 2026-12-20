@@ -1,6 +1,5 @@
 """Avilo Shop: Telegram launcher and server-backed Mini App."""
 import logging
-import os
 import re
 import threading
 import time
@@ -10,14 +9,14 @@ from database import Database
 from settings import Settings, https_url
 from telegram_api import Telegram, TelegramError
 
-# ── Настройки хостинга (Bothost → Переменные окружения) ──
-BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
-APP_URL = os.getenv("APP_URL", "").strip()
-ADMIN_ID = os.getenv("ADMIN_ID", "0").strip()
-SUPPORT_USERNAME = os.getenv("SUPPORT_USERNAME", "").strip().lstrip("@")
-HOST = os.getenv("HOST", "0.0.0.0")
-PORT = os.getenv("PORT", "8080")
-DB_PATH = os.getenv("DB_PATH", "data/avilo.sqlite3")
+# ── Настройки хостинга ──
+BOT_TOKEN = ""
+APP_URL = "https://bot-1797798557-8723-fegote.bothost.tech/"
+ADMIN_ID = 8872934046
+SUPPORT_USERNAME = "kocetu"
+HOST = "0.0.0.0"
+PORT = 8080
+DB_PATH = "data/avilo.sqlite3"
 
 # ── Тексты и логика бота ──
 
@@ -119,7 +118,7 @@ def main():
         if not 1 <= settings.port <= 65535:
             raise ValueError("PORT is out of range")
     except ValueError:
-        raise SystemExit("Check APP_URL (HTTPS), ADMIN_ID and PORT in environment variables.") from None
+        raise SystemExit("Check APP_URL (HTTPS), ADMIN_ID and PORT in main.py.") from None
     if not settings.token or not settings.app_url or settings.admin_id <= 0:
         raise SystemExit("Set BOT_TOKEN, APP_URL (HTTPS) and ADMIN_ID before starting Avilo.")
     db = Database(settings.database, settings.admin_id, settings.support)
