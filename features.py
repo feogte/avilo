@@ -1,5 +1,6 @@
 """Restored administration and explicitly isolated payment testing."""
 import json,re,sqlite3
+import notifications
 from datetime import datetime,timezone
 from urllib.parse import urlparse
 
@@ -71,7 +72,8 @@ def mutate(db,c,uid,verb,d):
         bal=db._user(c,uid)["balance"]
         c.execute("INSERT INTO deposits VALUES(?,?,?,?,?,?,?,?,?,?)",(op,uid,method,source,base,0,code,"pending",now(),bal))
         db._log(c,op,"Тестовая заявка на пополнение",f"ID {uid}\nМетод: {method}\nСумма: {source/100:g}\nК зачислению: {base/100:g} AVI")
-        return {"id":op,"message":"Тестовая заявка создана. Реальный платёж не производился."}
+        bonus=(base*p["pct"]+5000)//10000 if p else 0
+        return {"id":op,"message":"Тестовая заявка создана. Реальный платёж не производился.","notify":[[uid,notifications.deposit_request(uid,op,method,source,base+bonus,bonus=bonus)]]}
     if verb=="admin.deposit":
         if not db.test_payments:raise ShopError("Тестовые пополнения отключены.",403)
         op=text(d.get("id"),32);action=d.get("decision")
@@ -98,7 +100,11 @@ def mutate(db,c,uid,verb,d):
                 if target==db.admin_id:raise ShopError("Нельзя заблокировать владельца.")
                 c.execute("UPDATE users SET blocked=1 WHERE id=?",(target,))
                 db._log(c,db._op(c,"BLOCK"),"Доступ заблокирован",f"ID {target}")
-        db._notice(c,op,target,"Тестовое пополнение",msg);return {"id":op,"message":"Заявка обработана.","notify":[[target,msg]]}
+        db._notice(c,op,target,"Тестовое пополнение",msg)
+        notice=notifications.deposit_approved(target,op,r["base"]+bonus) if action=="approve" else notifications.deposit_rejected(target,op)
+        private=[[target,notice]]
+        if action=="block":private.append([target,notifications.block(target,True)])
+        return {"id":op,"message":"Заявка обработана.","notify":private}
     if verb=="admin.log_channel":
         channel=integer(d.get("channel"),-10**15,-1000000000)
         c.execute("UPDATE settings SET value=? WHERE key='log_channel_id'",(json.dumps(channel),))

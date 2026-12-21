@@ -1,5 +1,6 @@
 """Server-owned non-purchasable AVI points, catalog, orders and audit records."""
 import features
+import notifications
 import hashlib
 import json
 import re
@@ -309,7 +310,7 @@ class Database:
             self._log(c,op,"Покупка",f"ID {uid}\nТовар: {p['title']}\nКоличество: {qty}\nСписано: {cost/100:g} AVI")
             msg=f"Заказ {op} оформлен. Остаток: {balance/100:g} AVI. Для получения разрешённого товара обратитесь к владельцу."
             self._notice(c,op,uid,"Покупка оформлена",msg)
-            return {"id":op,"message":msg,"notify":[[uid,msg]]}
+            return {"id":op,"message":msg,"notify":[[uid,notifications.purchase(uid,op,p["calling_code"] or p["title"],qty,cost)]]}
         if verb=="transfer":
             amount=integer(d.get("amount"),1000)
             number=serial(d.get("card"))
@@ -333,7 +334,7 @@ class Database:
             received=f"{op}: получено {amount/100:g} AVI. Остаток {dest/100:g} AVI."
             self._notice(c,op,uid,"Перевод выполнен",msg)
             self._notice(c,op,target["id"],"Входящий перевод",received)
-            return {"id":op,"message":msg,"notify":[[uid,msg],[target["id"],received]]}
+            return {"id":op,"message":msg,"notify":[[uid,notifications.transfer(uid,op,target["id"],amount,fee=fee)],[target["id"],notifications.transfer(target["id"],op,uid,amount,incoming=True)]]}
         if verb=="admin.adjust":
             target=integer(d.get("user"),1,2**53-1)
             self._user(c,target)
@@ -345,7 +346,7 @@ class Database:
             msg=f"{op}: {delta/100:+g} AVI. Причина: {reason}. Остаток: {bal/100:g} AVI."
             self._log(c,op,"Коррекция баланса",f"ID {target}\nИзменение: {delta/100:+g} AVI\nБаланс: {bal/100:g} AVI\nПричина: {reason}")
             self._notice(c,op,target,"Баланс изменён",msg)
-            return {"id":op,"message":"Баланс изменён.","notify":[[target,msg]]}
+            return {"id":op,"message":"Баланс изменён.","notify":[[target,notifications.adjustment(target,op,delta,reason)]]}
         if verb=="admin.block":
             target=integer(d.get("user"),1,2**53-1)
             self._user(c,target)
@@ -357,7 +358,7 @@ class Database:
             label="Доступ заблокирован" if blocked else "Доступ восстановлен"
             self._log(c,op,label,f"ID {target}. Баланс сохранён.")
             self._notice(c,op,target,label,"Баланс сохранён.")
-            return {"id":op,"message":label,"notify":[[target,label+". Баланс сохранён."]]}
+            return {"id":op,"message":label,"notify":[[target,notifications.block(target,blocked)]]}
         if verb=="admin.product":
             pid=d.get("id")
             code=text(d.get("calling_code",""),4,False)

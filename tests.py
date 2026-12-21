@@ -246,6 +246,108 @@ class Tests(unittest.TestCase):
         message(100,"/admin");self.assertIn("управление",bot.sent[-1][1])
         message(101,"/orders");self.assertIn("Пока нет",bot.sent[-1][1])
 
+    def check_private_notice(self, result, index, uid, emoji_id, title, *, transaction=True):
+        target, payload=result["notify"][index]
+        self.assertEqual(target,uid)
+        text=payload["text"]
+        raw=text.encode("utf-16-le")
+        def value(entity):
+            return raw[2*entity["offset"]:2*(entity["offset"]+entity["length"])].decode("utf-16-le")
+        entities=payload["entities"]
+        self.assertEqual(entities[0]["type"],"custom_emoji")
+        self.assertEqual(entities[0]["custom_emoji_id"],emoji_id)
+        self.assertEqual(value(entities[1]),title)
+        self.assertEqual(entities[1]["type"],"bold")
+        bold=[value(e) for e in entities if e["type"]=="bold"]
+        self.assertIn("ID пользователя:",bold)
+        copied=[value(e) for e in entities if e["type"]=="code"]
+        self.assertIn(str(uid),copied)
+        if transaction:
+            self.assertIn(result["id"],copied)
+            self.assertIn("Транзакция:",bold)
+        else:
+            self.assertNotIn("Транзакция:",bold)
+        return text,bold,copied
+
+    def test_private_purchase_transfer_and_admin_notices(self):
+        funded=self.action(100,"admin.adjust",{"user":101,"delta":500000,"reason":"Проверка 🧪 <>&"})
+        txt,bold,_=self.check_private_notice(funded,0,101,"5472030678633684592","Баланс изменен!")
+        self.assertIn("Зачислено: 5000 AVI",txt)
+        self.assertIn("Причина: Проверка 🧪 <>&",txt)
+        self.assertIn("Причина:",bold)
+        debit=self.fund(delta=-123)
+        txt,_,_=self.check_private_notice(debit,0,101,"5472030678633684592","Баланс изменен!")
+        self.assertIn("Снято: 1.23 AVI",txt)
+        self.action(100,"admin.product",{"title":"Licensed demo asset","description":"Example","category":"Asset","price":6900,"stock":4,"emoji":"📦","calling_code":"+1"})
+        p=self.db.state(100)["products"][0]["id"]
+        order=self.action(101,"purchase",{"product":p,"quantity":3,"expected_price":6900})
+        txt,bold,_=self.check_private_notice(order,0,101,"5444856076954520455","Покупка оформлена!")
+        self.assertIn("Товар: +1 х3",txt)
+        self.assertIn("Списано с баланса: 207 AVI",txt)
+        self.assertIn("Товар:",bold)
+        transfer=self.action(101,"transfer",{"card":card(3),"amount":120001})
+        txt,_,copied=self.check_private_notice(transfer,0,101,"5472250091332993630","Перевод доставлен!")
+        self.assertIn("Сумма: 1200.01 AVI",txt)
+        self.assertIn("Комиссия: 24 AVI",txt)
+        self.assertIn("102",copied)
+        txt,_,copied=self.check_private_notice(transfer,1,102,"5472250091332993630","Пополнение получено!")
+        self.assertIn("Отправитель: 101",txt)
+        self.assertIn("101",copied)
+        self.assertNotIn("Комиссия",txt)
+        for status,eid,title in [(True,"5240241223632954241","Вы заблокированы"),(False,"5339112148175959615","Вы были разблокированы")]:
+            result=self.action(100,"admin.block",{"user":101,"blocked":status})
+            self.check_private_notice(result,0,101,eid,title,transaction=False)
+
+    def test_private_deposit_notices_are_explicitly_test_only(self):
+        db=Database(Path(self.temp.name)/"notice-test.sqlite",100,test_payments=True)
+        db.register({"id":101,"first_name":"Test"})
+        def act(uid,verb,data):
+            self.counter+=1
+            return db.action(uid,verb,data,f"notice_deposit_{self.counter:08d}")
+        act(100,"admin.promo_create",{"code":"BONUS","pct":1000,"limit":1})
+        act(101,"promo.select",{"code":"BONUS"})
+        request=act(101,"deposit.create",{"method":"KZT","source":80000})
+        txt,bold,_=self.check_private_notice(request,0,101,"5386367538735104399","Заявка на пополнение отправлена")
+        self.assertIn("Сумма: 800 ₸",txt)
+        self.assertIn("Сумма к зачислению: 110 AVI",txt)
+        self.assertIn("Тестовый режим. Реального платежа не было.",txt)
+        self.assertIn("Сумма к зачислению:",bold)
+        approved=act(100,"admin.deposit",{"id":request["id"],"decision":"approve"})
+        txt,_,_=self.check_private_notice(approved,0,101,"5314682799398090174","Пополнение подтверждено!")
+        self.assertIn("Зачислено: 110 AVI",txt)
+        self.assertIn("Реального платежа не было",txt)
+        request=act(101,"deposit.create",{"method":"STARS","source":10000})
+        rejected=act(100,"admin.deposit",{"id":request["id"],"decision":"reject"})
+        txt,_,_=self.check_private_notice(rejected,0,101,"5386367538735104399","Пополнение отменено")
+        self.assertIn("Реального платежа не было",txt)
+        request=act(101,"deposit.create",{"method":"RUB","source":5000})
+        blocked=act(100,"admin.deposit",{"id":request["id"],"decision":"block"})
+        self.check_private_notice(blocked,0,101,"5386367538735104399","Пополнение отменено")
+        self.check_private_notice(blocked,1,101,"5240241223632954241","Вы заблокированы",transaction=False)
+        with db.connection() as c:
+            self.assertEqual(db._user(c,101)["balance"],11000)
+            self.assertEqual(db._user(c,101)["blocked"],1)
+
+    def test_telegram_private_entities_and_safe_fallback(self):
+        from unittest.mock import patch
+        from telegram_api import Telegram, TelegramBadRequest, TelegramError
+        import notifications
+        payload=notifications.adjustment(101,"AVI_ADMIN_0000001",123,"🧪 <>&")
+        bot=Telegram("TEST_TOKEN")
+        with patch.object(bot,"call",side_effect=[TelegramBadRequest("rejected"),{}]) as call:
+            bot.send(101,payload)
+            first,second=[c.kwargs for c in call.call_args_list]
+            self.assertEqual(first["entities"],payload["entities"])
+            self.assertEqual(second["text"],first["text"])
+            self.assertEqual(second["entities"],[e for e in first["entities"] if e["type"]!="custom_emoji"])
+            self.assertEqual(first["chat_id"],101)
+        with patch.object(bot,"call",side_effect=TelegramError("network")) as call:
+            with self.assertRaises(TelegramError):bot.send(101,payload)
+            call.assert_called_once()
+        with patch.object(bot,"call",return_value={}) as call:
+            bot.send(-1005823781460,"Plain log")
+            self.assertEqual(call.call_args.kwargs,{"chat_id":-1005823781460,"text":"Plain log","link_preview_options":{"is_disabled":True}})
+
     def test_http_signed_session_and_api_permissions(self):
         bot=FakeBot()
         server=build_server(self.settings,self.db,bot)
@@ -267,6 +369,12 @@ class Tests(unittest.TestCase):
             self.assertEqual(e.exception.code,403)
             res=post("/api/action",100,{"action":"admin.adjust","data":{"user":101,"delta":1000,"reason":"Free points"},"key":"valid_request_123456"})
             self.assertTrue(res["id"].startswith("AVI_ADMIN_"))
+            self.assertEqual(len(bot.sent),1)
+            self.assertEqual(bot.sent[0][0],101)
+            self.assertEqual(bot.sent[0][1]["entities"][0]["custom_emoji_id"],"5472030678633684592")
+            self.assertNotIn("notify",res)
+            again=post("/api/action",100,{"action":"admin.adjust","data":{"user":101,"delta":1000,"reason":"Free points"},"key":"valid_request_123456"})
+            self.assertTrue(again["duplicate"])
             self.assertEqual(len(bot.sent),1)
             self.assertEqual(post("/api/state",101,{})["user"]["balance"],1000)
         finally:server.shutdown();server.server_close();t.join()
